@@ -1,170 +1,133 @@
-// cbBTC/USDC 1-minute scalp bot: an anchored inventory grid with a slow
-// trend guard and a heartbeat rebalance.
+// Anchor-grid inventory bot for the cbBTC/USDC 1-minute scalp race.
 //
-// Why this shape (all measured on the dev window, 1,440 bars):
-//   - The pool is thin (close depth about 640k USDC) and most bars barely
-//     move: the median 30-bar move is about 13 bps, while a near-full-size
-//     round trip pays about 40 bps in fees, slippage and its own impact.
-//     Directional scalping at size cannot clear that hurdle here; every
-//     full-size variant tested lost 60+ USDC on the dev window.
-//   - What does pay is holding inventory through the drift and trading only
-//     small slices at the margin. This bot keeps a position between a floor
-//     and a cap and trades 125 USDC slices against a resetting anchor: it
-//     sells a slice after a +10 bps rise from the anchor and buys one back
-//     after a -10 bps fall, harvesting the oscillation around the trend
-//     instead of paying full-size round trips on every signal.
-//   - A slow guard keeps it from averaging down against a broken trend:
-//     grid buys are blocked while the close sits under the mean of the
-//     last 240 closes.
-//   - In dead stretches the grid can go quiet for a long time, so a
-//     heartbeat rebalances one 100 USDC slice every 14 bars without a grid
-//     fill, alternating direction and respecting the same floor and cap;
-//     it never moves the grid anchor. That keeps the bot active (the race
-//     asks for at least 20 trades in 4 hours) at a measured cost of about
-//     12 bps per heartbeat round trip on the smallest tradable size.
-//   Dev grade of this design (local, this kit): net PnL about +4 USDC,
-//   about 112 trades, max drawdown about 1.4%.
-//   Deterministic: float64 on + - * / only, no clock, no environment,
-//   no randomness; every decision is a function of the bars and fills.
+// Idea: keep a core inventory near BASE (USDC value at the latest close) and
+// trade small slices against short-lived wiggles around the price of the most
+// recent fill (the anchor). When the close moves STEP_BPS above the anchor we
+// sell one slice; when it moves STEP_BPS below, we buy one slice back, but
+// never while price sits under its long moving average (no catching a falling
+// knife). Position value is fenced into [FLOOR, CAP]. If nothing fills for
+// IDLE_BARS bars, a heartbeat order nudges inventory back toward BASE so the
+// bot keeps trading (the race rewards >= 20 filled trades) without chasing.
+//
+// All decisions are pure functions of the bars and fills seen so far: no
+// clock, no randomness, no environment reads, so the two graded executions
+// produce byte-identical action logs.
 
-import { runBars, type Bar, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-const INITIAL_USDC = 650;
-const SLICE_USDC = 125;
-const FLOOR_USDC = 250;
-const CAP_USDC = 950;
-const GRID = 1 + 10 / 10000; // +10 bps above the anchor sells, -10 bps buys
-const GRID_DOWN = 1 - 10 / 10000;
-const SLOW_BARS = 240;
-const HEARTBEAT_BARS = 14;
-const HEARTBEAT_USDC = 100;
-const MAX_SLIPPAGE_BPS = 150;
+const SYM = 'CBBTC';
+const USDC = 1_000_000n; // quote units per 1 USDC
 
-const USDC = 1_000_000n;
-const INITIAL_Q = BigInt(INITIAL_USDC) * USDC;
-const SLICE_Q = BigInt(SLICE_USDC) * USDC;
-const FLOOR_Q = BigInt(FLOOR_USDC) * USDC;
-const CAP_Q = BigInt(CAP_USDC) * USDC;
-const HEARTBEAT_Q = BigInt(HEARTBEAT_USDC) * USDC;
+const BASE = 600n * USDC; // target inventory value
+const FLOOR = 250n * USDC; // never sell below this value (except heartbeat no)
+const CAP = 950n * USDC; // never buy above this value
+const SLICE = 150n * USDC; // grid slice size
+const HEART = 100n * USDC; // heartbeat order size (also the minimum buy)
+const STEP_BPS = 15n; // grid step around the anchor, in bps
+const MA_LEN = 240; // long moving-average length in bars
+const IDLE_BARS = 14; // bars without a fill before the heartbeat fires
+const SLIP_BPS = 250; // max_slippage_bps sent with every order
 
-/** The last SLOW_BARS closes, oldest first, for the trend guard's mean. */
-const closes: number[] = [];
-/** Close of the bar on which the last grid order was decided; null before the first bar. */
-let anchor: number | null = null;
-/** Bars since the last grid fill (heartbeat fills do not reset it). */
-let sinceGridFill = 0;
-/** Which direction the next heartbeat slice takes when both are possible. */
-let heartbeatBuyNext = true;
-let gridSeq = 0;
-let heartbeatSeq = 0;
-/** client_id -> { close, grid } for orders sent and not yet reported back. */
-const pendingOrders = new Map<string, { close: number; grid: boolean }>();
+const closes: bigint[] = [];
+let anchor: bigint | null = null; // raw price of the most recent fill
+let sinceFill = 0; // batches since the last filled order
 
-function slowMean(): number | null {
-  if (closes.length < SLOW_BARS) return null;
-  return closes.reduce((a, x) => a + x, 0) / SLOW_BARS;
+function maOk(close: bigint): boolean {
+  // True when close is at or above the mean of the last MA_LEN closes
+  // (all closes so far when fewer are available). Cross-multiplied to stay
+  // in exact integer arithmetic.
+  const n = closes.length;
+  if (n === 0) return true;
+  const from = n > MA_LEN ? n - MA_LEN : 0;
+  let sum = 0n;
+  for (let i = from; i < n; i++) sum += closes[i]!;
+  const count = BigInt(n - from);
+  return close * count >= sum;
 }
 
-/**
- * The qty (at the symbol's qty scale) worth `valueQ` quote units at
- * `priceRaw`, rounded up: a sell's worth at the latest close must clear the
- * 100 USDC minimum-notional check, and a truncated qty for exactly 100 USDC
- * lands a hair under it and is refused.
- */
-function qtyForValue(valueQ: bigint, priceRaw: bigint, priceScale: number, qtyScale: number, quoteScale: number): bigint {
-  const num = valueQ * 10n ** BigInt(qtyScale + priceScale);
-  const den = priceRaw * 10n ** BigInt(quoteScale);
-  return (num + den - 1n) / den;
+function qtyForValue(state: BarsState, valueQuote: bigint): bigint {
+  // Quantity of SYM whose worth at the latest close is about valueQuote.
+  const pos = state.positions.get(SYM);
+  if (pos === undefined || pos.qty === 0n) return 0n;
+  const held = state.value(SYM, pos.qty);
+  if (held <= 0n) return 0n;
+  return (pos.qty * valueQuote) / held;
 }
 
 await runBars({
-  onBatch(state, batch: Batch) {
-    // 1. Fills first: a filled grid order moves the anchor to the close of
-    //    the bar it was decided on and restarts the heartbeat clock.
-    for (const fill of batch.fills) {
-      const sent = pendingOrders.get(fill.client_id);
-      if (sent === undefined) continue;
-      pendingOrders.delete(fill.client_id);
-      if (fill.status === 'filled' && sent.grid) {
-        anchor = sent.close;
-        sinceGridFill = 0;
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    if (state.warmingUp) return [];
+    const close = state.close(SYM);
+    if (close === null) return [];
+    closes.push(close);
+
+    // Fold this batch's fills into the anchor before deciding.
+    let filled = false;
+    for (const f of batch.fills) {
+      if (f.status === 'filled' && f.symbol === SYM) {
+        anchor = BigInt(f.price);
+        filled = true;
+      }
+    }
+    sinceFill = filled ? 0 : sinceFill + 1;
+
+    const pos = state.positions.get(SYM);
+    const heldQty = pos?.qty ?? 0n;
+    const heldVal = heldQty === 0n ? 0n : state.value(SYM, heldQty);
+    const orders: OrderInput[] = [];
+
+    // First trade ever: take the base position in slices under the cap.
+    if (anchor === null) {
+      if (heldVal < BASE && state.cash >= HEART && maOk(close)) {
+        const want = BASE - heldVal;
+        const spend = want > SLICE ? SLICE : want;
+        if (spend >= HEART) {
+          orders.push({ side: 'buy', symbol: SYM, notional_quote_units: spend, max_slippage_bps: SLIP_BPS });
+        }
+      }
+      return orders;
+    }
+
+    const up = anchor * (10_000n + STEP_BPS); // sell trigger, x10000
+    const down = anchor * (10_000n - STEP_BPS); // buy trigger, x10000
+    const px = close * 10_000n;
+
+    if (px >= up && heldVal > FLOOR) {
+      // Price ran above the anchor: bank one slice, keep the floor.
+      let sellVal = heldVal - FLOOR;
+      if (sellVal > SLICE) sellVal = SLICE;
+      if (sellVal >= HEART) {
+        orders.push({ side: 'sell', symbol: SYM, qty: qtyForValue(state, sellVal), max_slippage_bps: SLIP_BPS });
+        return orders;
       }
     }
 
-    let bar: Bar | undefined;
-    for (const b of batch.bars) if (b.symbol === SYMBOL) bar = b;
-    if (bar === undefined) return [];
-    const close = Number(bar.c);
-    closes.push(close);
-    if (closes.length > SLOW_BARS) closes.shift();
-    sinceGridFill++;
-    if (state.warmingUp) return [];
-
-    const { fees } = state.hello;
-    const minNotional = BigInt(fees.min_notional_quote_units);
-    const held = state.positions.get(SYMBOL);
-    const qty = held?.qty ?? 0n;
-    const value = qty === 0n ? 0n : state.value(SYMBOL, qty);
-    const orders: (BuyInput | SellInput)[] = [];
-
-    const sendBuy = (amountQ: bigint, grid: boolean): void => {
-      let notional = amountQ;
-      if (state.cash < notional) notional = state.cash;
-      if (notional < minNotional) return;
-      const client_id = grid ? `g${++gridSeq}` : `h${++heartbeatSeq}`;
-      pendingOrders.set(client_id, { close, grid });
-      orders.push({ side: 'buy', client_id, symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    };
-    const sendSell = (amountQ: bigint, grid: boolean): void => {
-      const sym = state.symbols.get(SYMBOL)!;
-      const q = qtyForValue(amountQ, BigInt(bar!.c), sym.price_scale, sym.qty_scale, state.hello.capital.quote_scale);
-      if (q <= 0n || q > qty) return;
-      const client_id = grid ? `g${++gridSeq}` : `h${++heartbeatSeq}`;
-      pendingOrders.set(client_id, { close, grid });
-      orders.push({ side: 'sell', client_id, symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    };
-
-    // 2. First bar: take the initial position; the anchor starts here.
-    if (anchor === null) {
-      anchor = close;
-      sendBuy(INITIAL_Q, true);
-      return orders;
-    }
-    // Flat after the start (the initial buy was refused): try it again.
-    if (qty === 0n) {
-      sendBuy(INITIAL_Q, true);
-      return orders;
+    if (px <= down && heldVal < CAP && maOk(close)) {
+      // Price dipped below the anchor and the trend filter allows buying.
+      let buyVal = CAP - heldVal;
+      if (buyVal > SLICE) buyVal = SLICE;
+      if (buyVal > state.cash) buyVal = state.cash;
+      if (buyVal >= HEART) {
+        orders.push({ side: 'buy', symbol: SYM, notional_quote_units: buyVal, max_slippage_bps: SLIP_BPS });
+        return orders;
+      }
     }
 
-    // 3. Grid, then heartbeat, in that order — at most one order per bar.
-    if (value >= FLOOR_Q + SLICE_Q && close >= anchor * GRID) {
-      sendSell(SLICE_Q, true);
-    } else if (value <= CAP_Q - SLICE_Q && close <= anchor * GRID_DOWN) {
-      // The weight cap refuses a buy that takes the position over 100% of
-      // equity; near the cap that can bind even under CAP_USDC, so check it
-      // here instead of sending an order that comes back refused.
-      const mean = slowMean();
-      if ((mean === null || close >= mean) && value + SLICE_Q <= state.equity) sendBuy(SLICE_Q, true);
-    } else if (sinceGridFill >= HEARTBEAT_BARS) {
-      const canBuy = value <= CAP_Q - HEARTBEAT_Q && state.cash >= HEARTBEAT_Q && value + HEARTBEAT_Q <= state.equity;
-      const canSell = value >= FLOOR_Q + HEARTBEAT_Q;
-      if (heartbeatBuyNext && canBuy) {
-        sendBuy(HEARTBEAT_Q, false);
-        heartbeatBuyNext = false;
-        sinceGridFill = 0;
-      } else if (!heartbeatBuyNext && canSell) {
-        sendSell(HEARTBEAT_Q, false);
-        heartbeatBuyNext = true;
-        sinceGridFill = 0;
-      } else if (canBuy) {
-        sendBuy(HEARTBEAT_Q, false);
-        heartbeatBuyNext = false;
-        sinceGridFill = 0;
-      } else if (canSell) {
-        sendSell(HEARTBEAT_Q, false);
-        heartbeatBuyNext = true;
-        sinceGridFill = 0;
+    // Heartbeat: quiet for too long, drift inventory back toward BASE.
+    if (sinceFill >= IDLE_BARS) {
+      if (heldVal < BASE - HEART && state.cash >= HEART && maOk(close)) {
+        let buyVal = BASE - heldVal;
+        if (buyVal > state.cash) buyVal = state.cash;
+        if (buyVal >= HEART) {
+          orders.push({ side: 'buy', symbol: SYM, notional_quote_units: buyVal, max_slippage_bps: SLIP_BPS });
+        }
+      } else if (heldVal > BASE + HEART) {
+        let sellVal = heldVal - BASE;
+        if (sellVal > heldVal) sellVal = heldVal;
+        if (sellVal >= HEART) {
+          orders.push({ side: 'sell', symbol: SYM, qty: qtyForValue(state, sellVal), max_slippage_bps: SLIP_BPS });
+        }
       }
     }
     return orders;
